@@ -62,9 +62,40 @@ static uint64_t get_file_size(const char *path) {
     return (uint64_t)st.st_size;
 }
 
+/* Parse a RIFF/WAVE header (if present) to find the raw PCM "data" chunk offset & length.
+ * Returns true if valid RIFF/WAVE PCM found, setting *out_data_off and *out_data_len. */
+static bool probe_wave_data(const char *path, uint64_t *out_data_off, uint64_t *out_data_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    uint8_t hdr[12];
+    if (fread(hdr, 1, 12, fp) != 12 ||
+        memcmp(hdr, "RIFF", 4) != 0 || memcmp(hdr + 8, "WAVE", 4) != 0) {
+        fclose(fp);
+        return false;
+    }
+    uint8_t chdr[8];
+    while (fread(chdr, 1, 8, fp) == 8) {
+        uint32_t csz = (uint32_t)chdr[4] | ((uint32_t)chdr[5] << 8) |
+                       ((uint32_t)chdr[6] << 16) | ((uint32_t)chdr[7] << 24);
+        if (memcmp(chdr, "data", 4) == 0) {
+            off_t pos = ftello(fp);
+            fclose(fp);
+            if (pos < 0) return false;
+            if (out_data_off) *out_data_off = (uint64_t)pos;
+            if (out_data_len) *out_data_len = (uint64_t)csz;
+            return true;
+        }
+        uint64_t skip = (uint64_t)csz + (csz & 1u);
+        if (fseeko(fp, (off_t)skip, SEEK_CUR) != 0) break;
+    }
+    fclose(fp);
+    return false;
+}
+
 typedef struct {
     bool     has_idx00;
     bool     has_idx01;
+    bool     is_wave;
     uint32_t idx00_frames;
     uint32_t idx01_frames;
     uint32_t pregap_frames;
@@ -81,6 +112,7 @@ int cdrom_cue_open(cdrom_cue_t *cd, const char *cue_path) {
     dir_of_path(cue_path, base_dir, sizeof(base_dir));
 
     char cur_bin[512] = "";
+    bool cur_is_wave  = false;
     track_parse_meta_t meta[CDROM_MAX_TRACKS];
     memset(meta, 0, sizeof(meta));
 
@@ -94,6 +126,7 @@ int cdrom_cue_open(cdrom_cue_t *cd, const char *cue_path) {
         if (strncasecmp(p, "FILE ", 5) == 0) {
             p = skip_ws(p + 5);
             char fname[384] = "";
+            char *after = p;
             if (*p == '"') {
                 p++;
                 char *end = strchr(p, '"');
@@ -102,8 +135,16 @@ int cdrom_cue_open(cdrom_cue_t *cd, const char *cue_path) {
                 if (n >= sizeof(fname)) n = sizeof(fname) - 1;
                 memcpy(fname, p, n);
                 fname[n] = '\0';
+                after = end + 1;
             } else {
                 sscanf(p, "%383s", fname);
+                while (*after && !isspace((unsigned char)*after)) after++;
+            }
+            after = skip_ws(after);
+            cur_is_wave = (strncasecmp(after, "WAVE", 4) == 0);
+            if (!cur_is_wave) {
+                size_t fl = strlen(fname);
+                if (fl >= 4u && strcasecmp(fname + fl - 4u, ".wav") == 0) cur_is_wave = true;
             }
             if (fname[0] == '/') {
                 snprintf(cur_bin, sizeof(cur_bin), "%s", fname);
@@ -120,6 +161,7 @@ int cdrom_cue_open(cdrom_cue_t *cd, const char *cue_path) {
             memset(t, 0, sizeof(*t));
             t->number = (uint8_t)tnum;
             snprintf(t->bin_path, sizeof(t->bin_path), "%s", cur_bin);
+            meta[cur_idx].is_wave = cur_is_wave;
             if (strcasecmp(ttype, "MODE1/2048") == 0) {
                 t->type = CD_TRACK_MODE1_2048; t->sector_size = 2048u;
             } else if (strcasecmp(ttype, "MODE1/2352") == 0) {
@@ -162,20 +204,24 @@ int cdrom_cue_open(cdrom_cue_t *cd, const char *cue_path) {
         bool same_file_as_next = (i + 1 < cd->num_tracks &&
                                   strcmp(t->bin_path, cd->tracks[i + 1].bin_path) == 0);
 
+        uint64_t wav_base_off = 0;
+        uint64_t wav_data_len = 0;
+        bool has_wav = meta[i].is_wave && probe_wave_data(t->bin_path, &wav_base_off, &wav_data_len);
+
         if (!same_file_as_prev) {
-            /* New BIN file: pregap_synth advances disc LBA before INDEX 01 */
+            /* New BIN/WAV file: pregap_synth advances disc LBA before INDEX 01 */
             t->pregap_synth = meta[i].pregap_frames;
             t->pregap_lba   = running_lba;
             t->start_lba    = running_lba + t->pregap_synth + meta[i].idx01_frames;
-            t->file_offset  = (uint64_t)meta[i].idx01_frames * t->sector_size;
+            t->file_offset  = wav_base_off + (uint64_t)meta[i].idx01_frames * t->sector_size;
         } else {
-            /* Same BIN file as previous track: file frame offsets are relative to file start */
+            /* Same BIN/WAV file as previous track: file frame offsets are relative to file start */
             uint32_t prev_base_lba = cd->tracks[i - 1].start_lba - meta[i - 1].idx01_frames;
             t->pregap_synth = meta[i].pregap_frames;
             t->start_lba    = prev_base_lba + meta[i].idx01_frames + t->pregap_synth;
             t->pregap_lba   = meta[i].has_idx00 ? (prev_base_lba + meta[i].idx00_frames)
                                                 : (t->start_lba - t->pregap_synth);
-            t->file_offset  = (uint64_t)meta[i].idx01_frames * t->sector_size;
+            t->file_offset  = wav_base_off + (uint64_t)meta[i].idx01_frames * t->sector_size;
         }
 
         uint32_t end_lba = 0;
@@ -186,7 +232,12 @@ int cdrom_cue_open(cdrom_cue_t *cd, const char *cue_path) {
             end_lba = base_lba + next_start_frames;
         } else {
             uint64_t fsz = get_file_size(t->bin_path);
-            uint32_t total_file_sectors = (uint32_t)(fsz / t->sector_size);
+            uint64_t payload_sz = fsz;
+            if (has_wav) {
+                uint64_t avail = (fsz > wav_base_off) ? (fsz - wav_base_off) : 0u;
+                payload_sz = (wav_data_len <= avail) ? wav_data_len : avail;
+            }
+            uint32_t total_file_sectors = (uint32_t)(payload_sz / t->sector_size);
             uint32_t rem_sectors = (total_file_sectors > meta[i].idx01_frames)
                                    ? (total_file_sectors - meta[i].idx01_frames) : 0u;
             end_lba = t->start_lba + rem_sectors;

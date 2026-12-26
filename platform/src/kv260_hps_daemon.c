@@ -33,6 +33,7 @@
 
 #include "hps_io_host.h"
 #include "cdrom_cue.h"
+#include "pcecd_host.h"
 #include "input_map.h"
 #include "mister_ini.h"
 
@@ -55,7 +56,7 @@
 #define KV260_DEFAULT_SYS_CLK_HZ 50000000u
 #define KV260_TELEMETRY_PATH "/run/kv260-core-telemetry.json"
 
-#define DAEMON_MAX_INPUTS    4u
+#define DAEMON_MAX_INPUTS    12u
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -165,6 +166,61 @@ static int daemon_mmio_open(daemon_mmio_t *m, bool dry_run, uint32_t base_addr,
     return 0;
 }
 
+
+/* Ensure ZynqMP PS S_AXI_HP0_FPD (AFIFM2) & S_AXI_HP1_FPD (AFIFM3) match our
+ * Vivado BD 64-bit AXI4 masters (FABRIC_WIDTH=1, 0x3b1). KV260 boots with
+ * 128-bit (0x3b0), which drops writes to odd 64-bit lanes if left unchanged.
+ * Always hold core reset + assert AFIFM PAUSE (bit 3) before changing width! */
+#define KV260_AFIFM2_PHYS  0xFD380000UL
+#define KV260_AFIFM3_PHYS  0xFD390000UL
+#define KV260_AFIFM_RDCTRL (0x00u / 4u)
+#define KV260_AFIFM_WRCTRL (0x14u / 4u)
+
+static void ps_ensure_hp_64bit(int mem_fd, daemon_mmio_t *mmio, bool verbose) {
+    if (mem_fd < 0 || !mmio || mmio->dry_run) return;
+    const off_t bases[2] = { (off_t)KV260_AFIFM2_PHYS, (off_t)KV260_AFIFM3_PHYS };
+    volatile uint32_t *maps[2] = { NULL, NULL };
+    bool need_fix = false;
+    for (int i = 0; i < 2; i++) {
+        void *v = mmap(NULL, 0x1000u, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, bases[i]);
+        if (v == MAP_FAILED) continue;
+        maps[i] = (volatile uint32_t *)v;
+        uint32_t rd = maps[i][KV260_AFIFM_RDCTRL];
+        uint32_t wr = maps[i][KV260_AFIFM_WRCTRL];
+        if ((rd & 3u) != 1u || (wr & 3u) != 1u) need_fix = true;
+    }
+    if (need_fix) {
+        uint32_t st_saved = mmio_read32(mmio, HPS_REG_STATUS_LO);
+        mmio_write32(mmio, HPS_REG_STATUS_LO, st_saved | 1u);
+        usleep(2000);
+        for (int i = 0; i < 2; i++) {
+            if (!maps[i]) continue;
+            uint32_t rd = maps[i][KV260_AFIFM_RDCTRL];
+            uint32_t wr = maps[i][KV260_AFIFM_WRCTRL];
+            maps[i][KV260_AFIFM_RDCTRL] = rd | (1u << 3);
+            maps[i][KV260_AFIFM_WRCTRL] = wr | (1u << 3);
+        }
+        usleep(2000);
+        for (int i = 0; i < 2; i++) {
+            if (!maps[i]) continue;
+            uint32_t rd = maps[i][KV260_AFIFM_RDCTRL];
+            uint32_t wr = maps[i][KV260_AFIFM_WRCTRL];
+            uint32_t nrd = (rd & ~0xBu) | 1u;
+            uint32_t nwr = (wr & ~0xBu) | 1u;
+            maps[i][KV260_AFIFM_RDCTRL] = nrd;
+            maps[i][KV260_AFIFM_WRCTRL] = nwr;
+            if (verbose) {
+                printf("kv260-hps-daemon: AFIFM%d (HP%d) 64-bit: RD=0x%08X->0x%08X WR=0x%08X->0x%08X\n",
+                       i + 2, i, rd, maps[i][KV260_AFIFM_RDCTRL], wr, maps[i][KV260_AFIFM_WRCTRL]);
+            }
+        }
+        mmio_write32(mmio, HPS_REG_STATUS_LO, st_saved);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (maps[i]) munmap((void *)maps[i], 0x1000u);
+    }
+}
+
 static void daemon_mmio_close(daemon_mmio_t *m) {
     if (!m->dry_run && m->mmio) {
         munmap((void *)m->mmio, KV260_MMIO_SIZE);
@@ -182,9 +238,13 @@ static void daemon_mmio_close(daemon_mmio_t *m) {
 typedef struct {
     int         fd;
     input_map_t map;
+    bool        is_gamepad;
     bool        is_keyboard;
     bool        is_mouse;
-    uint32_t    raw_mask;
+    int         joy_slot;    /* 0..3 for gamepads (or keyboard-as-P1), -1 if none */
+    uint32_t    key_mask;
+    uint32_t    hat_mask;
+    uint32_t    stick_mask;
     int8_t      lx, ly, rx, ry;
     uint8_t     mouse_btn;
 } daemon_in_slot_t;
@@ -196,29 +256,66 @@ typedef struct {
     bool             mouse_toggle;
 } daemon_inputs_t;
 
+/* Translate input_map logical bits (MAP_*) into canonical MiSTer joystick_0..3 bit order:
+ * [0]=RIGHT, [1]=LEFT, [2]=DOWN, [3]=UP, [4]=I/A, [5]=II/B, [6]=SELECT, [7]=RUN/START,
+ * [8]=III/X, [9]=IV/Y, [10]=V/L, [11]=VI/R, [12]=COIN, [13]=MENU */
+static uint32_t map_mask_to_mister_joy(uint32_t m) {
+    uint32_t j = 0u;
+    if (m & INPUT_BIT(MAP_RIGHT))  j |= (1u << 0);
+    if (m & INPUT_BIT(MAP_LEFT))   j |= (1u << 1);
+    if (m & INPUT_BIT(MAP_DOWN))   j |= (1u << 2);
+    if (m & INPUT_BIT(MAP_UP))     j |= (1u << 3);
+    if (m & INPUT_BIT(MAP_A))      j |= (1u << 4);
+    if (m & INPUT_BIT(MAP_B))      j |= (1u << 5);
+    if (m & INPUT_BIT(MAP_SELECT)) j |= (1u << 6);
+    if (m & INPUT_BIT(MAP_START))  j |= (1u << 7);
+    if (m & INPUT_BIT(MAP_X))      j |= (1u << 8);
+    if (m & INPUT_BIT(MAP_Y))      j |= (1u << 9);
+    if (m & INPUT_BIT(MAP_L))      j |= (1u << 10);
+    if (m & INPUT_BIT(MAP_R))      j |= (1u << 11);
+    if (m & INPUT_BIT(MAP_COIN))   j |= (1u << 12);
+    if (m & INPUT_BIT(MAP_MENU))   j |= (1u << 13);
+    return j;
+}
+
 static void daemon_inputs_open(daemon_inputs_t *in, const char *input_dir,
                                const char *config_dir, const char *core_name) {
     memset(in, 0, sizeof(*in));
-    for (unsigned i = 0; i < DAEMON_MAX_INPUTS; i++) in->slots[i].fd = -1;
+    for (unsigned i = 0; i < DAEMON_MAX_INPUTS; i++) {
+        in->slots[i].fd       = -1;
+        in->slots[i].joy_slot = -1;
+    }
 
     input_inventory_t inv;
     char maps_dir[320];
     snprintf(maps_dir, sizeof(maps_dir), "%s/inputs", config_dir);
     if (input_inventory_scan(&inv, input_dir, maps_dir) <= 0) return;
 
-    for (int i = 0; i < inv.count && in->count < DAEMON_MAX_INPUTS; i++) {
-        const input_device_info_t *d = &inv.devs[i];
-        if (!d->is_gamepad && !d->is_keyboard && !d->is_mouse) continue;
-        int fd = open(d->path, O_RDONLY | O_NONBLOCK);
-        if (fd < 0) continue;
+    int next_joy = 0;
+    /* Pass 1: assign real gamepads to JOY0..3 first so keyboards/mice never displace P1 */
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < inv.count && in->count < DAEMON_MAX_INPUTS; i++) {
+            const input_device_info_t *d = &inv.devs[i];
+            bool want = (pass == 0) ? d->is_gamepad : (!d->is_gamepad && (d->is_keyboard || d->is_mouse));
+            if (!want) continue;
+            int fd = open(d->path, O_RDONLY | O_NONBLOCK);
+            if (fd < 0) continue;
 
-        daemon_in_slot_t *s = &in->slots[in->count++];
-        s->fd          = fd;
-        s->is_keyboard = d->is_keyboard;
-        s->is_mouse    = d->is_mouse;
-        input_map_load_for_core(&s->map, config_dir, core_name,
-                                d->vendor, d->product, d->is_keyboard, d->name,
-                                NULL, 0);
+            daemon_in_slot_t *s = &in->slots[in->count++];
+            s->fd          = fd;
+            s->is_gamepad  = d->is_gamepad;
+            s->is_keyboard = d->is_keyboard;
+            s->is_mouse    = d->is_mouse;
+            s->joy_slot    = -1;
+            input_map_load_for_core(&s->map, config_dir, core_name,
+                                    d->vendor, d->product, d->is_keyboard, d->name,
+                                    NULL, 0);
+            if (d->is_gamepad && next_joy < 4) {
+                s->joy_slot = next_joy++;
+            } else if (d->is_keyboard && s->map.kbd_as_joy) {
+                s->joy_slot = 0; /* OR keyboard joystick keys into P1 */
+            }
+        }
     }
 }
 
@@ -242,6 +339,7 @@ static int8_t norm_to_i8(int v) {
 static void daemon_inputs_poll(daemon_inputs_t *in, hps_io_host_t *host, uint64_t t_ms) {
     if (in->count == 0) return;
 
+    uint32_t joy_out[4] = {0u, 0u, 0u, 0u};
     int8_t lx[4] = {0, 0, 0, 0}, ly[4] = {0, 0, 0, 0};
     int8_t rx[4] = {0, 0, 0, 0}, ry[4] = {0, 0, 0, 0};
     bool reset_triggered = false;
@@ -258,8 +356,8 @@ static void daemon_inputs_poll(daemon_inputs_t *in, hps_io_host_t *host, uint64_
             if (ev.type == EV_KEY) {
                 input_logical_btn_t b = input_map_lookup(&s->map, ev.code);
                 if (b < MAP_BTN_COUNT) {
-                    if (ev.value) s->raw_mask |= INPUT_BIT(b);
-                    else          s->raw_mask &= ~INPUT_BIT(b);
+                    if (ev.value) s->key_mask |= INPUT_BIT(b);
+                    else          s->key_mask &= ~INPUT_BIT(b);
                 }
                 if (s->is_keyboard && ev.code < 256) {
                     in->ps2_toggle = !in->ps2_toggle;
@@ -274,23 +372,33 @@ static void daemon_inputs_poll(daemon_inputs_t *in, hps_io_host_t *host, uint64_
                     if (ev.code == BTN_MIDDLE) { if (ev.value) s->mouse_btn |= 4u; else s->mouse_btn &= ~4u; mouse_dirty = true; }
                 }
             } else if (ev.type == EV_ABS) {
-                int n = input_normalize_axis(&s->map, ev.value);
-                if (ev.code == ABS_X || ev.code == ABS_HAT0X) {
-                    s->lx = norm_to_i8(n);
-                    int dir = input_axis_to_dir(&s->map, ev.value);
-                    s->raw_mask &= ~(INPUT_BIT(MAP_LEFT) | INPUT_BIT(MAP_RIGHT));
-                    if (dir < 0) s->raw_mask |= INPUT_BIT(MAP_LEFT);
-                    if (dir > 0) s->raw_mask |= INPUT_BIT(MAP_RIGHT);
-                } else if (ev.code == ABS_Y || ev.code == ABS_HAT0Y) {
-                    s->ly = norm_to_i8(n);
-                    int dir = input_axis_to_dir(&s->map, ev.value);
-                    s->raw_mask &= ~(INPUT_BIT(MAP_UP) | INPUT_BIT(MAP_DOWN));
-                    if (dir < 0) s->raw_mask |= INPUT_BIT(MAP_UP);
-                    if (dir > 0) s->raw_mask |= INPUT_BIT(MAP_DOWN);
-                } else if (ev.code == ABS_RX) {
-                    s->rx = norm_to_i8(n);
-                } else if (ev.code == ABS_RY) {
-                    s->ry = norm_to_i8(n);
+                if (ev.code == ABS_HAT0X) {
+                    s->hat_mask &= ~(INPUT_BIT(MAP_LEFT) | INPUT_BIT(MAP_RIGHT));
+                    if (ev.value < 0) s->hat_mask |= INPUT_BIT(MAP_LEFT);
+                    if (ev.value > 0) s->hat_mask |= INPUT_BIT(MAP_RIGHT);
+                } else if (ev.code == ABS_HAT0Y) {
+                    s->hat_mask &= ~(INPUT_BIT(MAP_UP) | INPUT_BIT(MAP_DOWN));
+                    if (ev.value < 0) s->hat_mask |= INPUT_BIT(MAP_UP);
+                    if (ev.value > 0) s->hat_mask |= INPUT_BIT(MAP_DOWN);
+                } else {
+                    int n = input_normalize_axis(&s->map, ev.value);
+                    if (ev.code == ABS_X) {
+                        s->lx = norm_to_i8(n);
+                        int dir = input_axis_to_dir(&s->map, ev.value);
+                        s->stick_mask &= ~(INPUT_BIT(MAP_LEFT) | INPUT_BIT(MAP_RIGHT));
+                        if (dir < 0) s->stick_mask |= INPUT_BIT(MAP_LEFT);
+                        if (dir > 0) s->stick_mask |= INPUT_BIT(MAP_RIGHT);
+                    } else if (ev.code == ABS_Y) {
+                        s->ly = norm_to_i8(n);
+                        int dir = input_axis_to_dir(&s->map, ev.value);
+                        s->stick_mask &= ~(INPUT_BIT(MAP_UP) | INPUT_BIT(MAP_DOWN));
+                        if (dir < 0) s->stick_mask |= INPUT_BIT(MAP_UP);
+                        if (dir > 0) s->stick_mask |= INPUT_BIT(MAP_DOWN);
+                    } else if (ev.code == ABS_RX) {
+                        s->rx = norm_to_i8(n);
+                    } else if (ev.code == ABS_RY) {
+                        s->ry = norm_to_i8(n);
+                    }
                 }
             } else if (ev.type == EV_REL && s->is_mouse) {
                 if (ev.code == REL_X) { mdx += ev.value; mouse_dirty = true; }
@@ -311,18 +419,26 @@ static void daemon_inputs_poll(daemon_inputs_t *in, hps_io_host_t *host, uint64_
             host->ops.write32(host->ops.ctx, HPS_REG_MOUSE, mword);
         }
 
-        uint32_t eff = input_apply_turbo(s->raw_mask, s->map.turbo_mask, s->map.turbo_hz, t_ms);
-        static const uint32_t joy_regs[4] = {
-            HPS_REG_JOY0, HPS_REG_JOY1, HPS_REG_JOY2, HPS_REG_JOY3
-        };
-        host->ops.write32(host->ops.ctx, joy_regs[i], eff);
+        uint32_t raw_mask = s->key_mask | s->hat_mask | s->stick_mask;
+        uint32_t eff = input_apply_turbo(raw_mask, s->map.turbo_mask, s->map.turbo_hz, t_ms);
+        if (s->joy_slot >= 0 && s->joy_slot < 4) {
+            joy_out[s->joy_slot] |= map_mask_to_mister_joy(eff);
+            if (s->is_gamepad) {
+                lx[s->joy_slot] = s->lx; ly[s->joy_slot] = s->ly;
+                rx[s->joy_slot] = s->rx; ry[s->joy_slot] = s->ry;
+            }
+        }
 
-        lx[i] = s->lx; ly[i] = s->ly;
-        rx[i] = s->rx; ry[i] = s->ry;
-
-        if (input_check_reset_combo(s->raw_mask, s->map.reset_combo)) {
+        if (input_check_reset_combo(raw_mask, s->map.reset_combo)) {
             reset_triggered = true;
         }
+    }
+
+    static const uint32_t joy_regs[4] = {
+        HPS_REG_JOY0, HPS_REG_JOY1, HPS_REG_JOY2, HPS_REG_JOY3
+    };
+    for (unsigned p = 0; p < 4u; p++) {
+        host->ops.write32(host->ops.ctx, joy_regs[p], joy_out[p]);
     }
 
     uint32_t l01 = ((uint32_t)(uint8_t)ly[1] << 24) | ((uint32_t)(uint8_t)lx[1] << 16) |
@@ -947,98 +1063,6 @@ static int daemon_load_mra(hps_io_host_t *host, daemon_mmio_t *mmio,
     return rc;
 }
 
-
-/* Synthesize MiSTer 512-byte SNES header for raw .sfc/.smc ROMs so SNES.sv
- * (which strips ioctl_addr - 512 and parses rom_type/size/region from bytes 0..3)
- * boots headerless .sfc files out of the box. */
-static bool is_snes_rom_ext(const char *path) {
-    if (!path) return false;
-    const char *dot = strrchr(path, '.');
-    if (!dot) return false;
-    return (strcasecmp(dot, ".sfc") == 0 || strcasecmp(dot, ".smc") == 0);
-}
-
-static int score_snes_hdr(const uint8_t *rom, size_t len, size_t off) {
-    if (off + 0x40 > len) return -100;
-    const uint8_t *h = rom + off;
-    uint16_t comp = (uint16_t)h[0x1C] | ((uint16_t)h[0x1D] << 8);
-    uint16_t csum = (uint16_t)h[0x1E] | ((uint16_t)h[0x1F] << 8);
-    int score = 0;
-    if ((uint16_t)(comp ^ csum) == 0xFFFFu) score += 8;
-    uint8_t map = h[0x15];
-    if ((off == 0x7FC0 && (map & 0x0F) == 0) ||
-        (off == 0xFFC0 && (map & 0x0F) == 1) ||
-        (off == 0x40FFC0 && (map & 0x0F) == 5)) score += 4;
-    if (h[0x17] >= 7 && h[0x17] <= 13) score += 2;
-    if (h[0x18] <= 8) score += 1;
-    uint16_t rst = (uint16_t)h[0x3C] | ((uint16_t)h[0x3D] << 8);
-    if (rst >= 0x8000u) score += 2;
-    return score;
-}
-
-static int daemon_stream_snes_rom(hps_io_host_t *host, uint8_t index,
-                                  const char *path, bool verbose) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return -ENOENT;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -EIO; }
-    long fsz = ftell(fp);
-    if (fsz <= 0) { fclose(fp); return -EIO; }
-    rewind(fp);
-
-    uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
-    if (!raw) { fclose(fp); return -ENOMEM; }
-    if (fread(raw, 1, (size_t)fsz, fp) != (size_t)fsz) {
-        free(raw); fclose(fp); return -EIO;
-    }
-    fclose(fp);
-
-    const uint8_t *rom = raw;
-    size_t rom_len = (size_t)fsz;
-    if ((rom_len % 1024u) == 512u && rom_len > 512u) {
-        rom += 512;
-        rom_len -= 512;
-    }
-
-    int s_lo = score_snes_hdr(rom, rom_len, 0x7FC0);
-    int s_hi = score_snes_hdr(rom, rom_len, 0xFFC0);
-    int s_ex = score_snes_hdr(rom, rom_len, 0x40FFC0);
-    uint8_t rom_type = 0;
-    size_t hoff = 0x7FC0;
-    if (s_hi > s_lo && s_hi >= s_ex) { rom_type = 1; hoff = 0xFFC0; }
-    else if (s_ex > s_lo && s_ex > s_hi) { rom_type = 2; hoff = 0x40FFC0; }
-
-    uint8_t rom_size = 9;
-    uint8_t ram_size = 0;
-    uint8_t pal = 0;
-    if (hoff + 0x40 <= rom_len) {
-        const uint8_t *h = rom + hoff;
-        if (h[0x17] >= 7 && h[0x17] <= 13) rom_size = h[0x17];
-        if (h[0x18] <= 8) ram_size = h[0x18];
-        uint8_t country = h[0x19];
-        if ((country >= 2 && country <= 12) || country == 17) pal = 1;
-    }
-    /* Ensure rom_size covers actual file length */
-    while (((size_t)1024u << rom_size) < rom_len && rom_size < 13) rom_size++;
-
-    uint8_t *out = (uint8_t *)calloc(512u + rom_len, 1);
-    if (!out) { free(raw); return -ENOMEM; }
-    out[0] = (uint8_t)(((ram_size & 0x0Fu) << 4) | (rom_size & 0x0Fu));
-    out[1] = rom_type;
-    out[2] = 0;
-    out[3] = pal;
-    memcpy(out + 512, rom, rom_len);
-    free(raw);
-
-    uint8_t idx = (index == 0) ? 1u : index;
-    if (verbose) {
-        printf("kv260-hps-daemon: SNES synthetic 512B header: type=%u rom_sz=%u ram_sz=%u pal=%u (%zu B)\n",
-               rom_type, rom_size, ram_size, pal, rom_len);
-    }
-    int rc = hps_io_ioctl_stream_buf_ex(host, idx, out, 512u + rom_len, true);
-    free(out);
-    return rc;
-}
-
 static void usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s [options]\n"
@@ -1052,12 +1076,16 @@ static void usage(const char *prog) {
             "  --ini <path>          MiSTer.ini path (default: <root>/MiSTer.ini)\n"
             "  --input-dir <dir>     Linux evdev dir (default: /dev/input)\n"
             "  --slot0..3 <path>     Mount virtual disk image in slot 0..3\n"
-            "  --cdrom <path.cue>    Open .cue/.bin CD-ROM/CDDA image\n"
+            "  --cdrom <cue|chd>     Open .cue/.bin or .chd CD-ROM/CDDA image\n"
+            "  --cd-bios <path>      Override TurboGrafx-CD BIOS path (default: <root>/games/TGFX16-CD/cd_bios.rom)\n"
+            "  --cd-enable           Enable TurboGrafx-CD BIOS/SCSI bridge even without a disc\n"
             "  --autoload            Auto-load boot.rom / boot0..3.rom before release\n"
             "  --rom <path>          Stream ROM file via ioctl (see --wide, --index)\n"
             "  --mra <path.mra>      Parse & load MiSTer Arcade .mra (ROM + DIPs + mod)\n"
-            "  --wide <0|1>          ioctl bus width: 0=8-bit (+1), 1=16-bit (+2) (default: 0)\n"
-            "  --index <N>           ioctl_index for --rom (default: 0)\n"
+            "  --wide <0|1>          ioctl bus width: 0=8-bit (+1), 1=16-bit (+2) (auto 1 for tg16)\n"
+            "  --index <N>           ioctl_index for --rom (default: 0; auto 1 for .sgx)\n"
+            "  --status <hex>        Initial STATUS_LO [31:0] bitmask (bit 0 reset cleared after load)\n"
+            "  --status-hi <hex>     Initial STATUS_HI [63:32] bitmask\n"
             "  --rotate <0..3>       Override ASCAL rotation (0=0, 1=90CW, 2=180, 3=270CCW)\n"
             "  --keep-video          Keep ZynqMP DP PL live video active on exit\n"
             "  --no-video            Do not switch ZynqMP DP to PL live video\n"
@@ -1074,10 +1102,18 @@ int main(int argc, char **argv) {
     const char *ini_path   = NULL;
     const char *input_dir  = "/dev/input";
     const char *cdrom_path = NULL;
+    const char *cd_bios_path = NULL;
+    bool        cd_enable  = false;
     const char *rom_path   = NULL;
     const char *mra_path   = NULL;
     bool        ioctl_wide = false;
+    bool        wide_explicit = false;
     uint8_t     rom_index  = 0;
+    bool        index_explicit = false;
+    uint32_t    init_status_lo = 0u;
+    bool        has_status_lo  = false;
+    uint32_t    init_status_hi = 0u;
+    bool        has_status_hi  = false;
     int         rot_ovr    = -1;
     bool        keep_video = false;
     bool        no_video   = false;
@@ -1114,6 +1150,11 @@ int main(int argc, char **argv) {
             input_dir = argv[++i];
         } else if (strcmp(argv[i], "--cdrom") == 0 && i + 1 < argc) {
             cdrom_path = argv[++i];
+        } else if (strcmp(argv[i], "--cd-bios") == 0 && i + 1 < argc) {
+            cd_bios_path = argv[++i];
+            cd_enable = true;
+        } else if (strcmp(argv[i], "--cd-enable") == 0) {
+            cd_enable = true;
         } else if (strncmp(argv[i], "--slot", 6) == 0 && argv[i][6] >= '0' &&
                    argv[i][6] <= '3' && argv[i][7] == '\0' && i + 1 < argc) {
             int slot = argv[i][6] - '0'; slot_paths[slot] = argv[++i];
@@ -1133,8 +1174,16 @@ int main(int argc, char **argv) {
             mra_path = argv[++i];
         } else if (strcmp(argv[i], "--wide") == 0 && i + 1 < argc) {
             ioctl_wide = (atoi(argv[++i]) != 0);
+            wide_explicit = true;
         } else if (strcmp(argv[i], "--index") == 0 && i + 1 < argc) {
             rom_index = (uint8_t)(strtoul(argv[++i], NULL, 0) & 0xFFu);
+            index_explicit = true;
+        } else if (strcmp(argv[i], "--status") == 0 && i + 1 < argc) {
+            init_status_lo = (uint32_t)strtoul(argv[++i], NULL, 0);
+            has_status_lo  = true;
+        } else if (strcmp(argv[i], "--status-hi") == 0 && i + 1 < argc) {
+            init_status_hi = (uint32_t)strtoul(argv[++i], NULL, 0);
+            has_status_hi  = true;
         } else if (strcmp(argv[i], "--rotate") == 0 && i + 1 < argc) {
             rot_ovr = atoi(argv[++i]) & 3;
         } else if (strcmp(argv[i], "--keep-video") == 0) {
@@ -1176,6 +1225,9 @@ int main(int argc, char **argv) {
     hps_io_reg_ops_t ops = { mmio_read32, mmio_write32, &mmio };
     hps_io_host_init(&host, ops);
 
+    /* Ensure ZynqMP PS HP0/HP1 fabric width matches 64-bit BD masters */
+    ps_ensure_hp_64bit(mmio.mem_fd, &mmio, verbose);
+
     /* Optional ASCAL filter_mode configuration (ASCAL_CTRL[5:4]) */
     if (filter_mode >= 0) {
         uint32_t ac = mmio_read32(&mmio, KV260_REG_ASCAL_CTRL);
@@ -1199,6 +1251,22 @@ int main(int argc, char **argv) {
         mmio_write32(&mmio, KV260_REG_ASCAL_CTRL, ac);
     }
 
+    /* Auto-configure TG16 defaults: WIDE=1 and .sgx -> index=1 */
+    bool is_tg16 = (strcasecmp(core_name, "tg16") == 0 || strcasecmp(core_name, "tgfx16") == 0);
+    if (is_tg16 && !wide_explicit) {
+        ioctl_wide = true;
+    }
+    if (is_tg16 && rom_path && !index_explicit) {
+        size_t rl = strlen(rom_path);
+        if (rl >= 4u && strcasecmp(rom_path + rl - 4u, ".sgx") == 0) {
+            rom_index = 1u;
+        }
+    }
+
+    /* Apply optional initial core STATUS_LO / STATUS_HI before ROM load */
+    if (has_status_lo) mmio_write32(&mmio, HPS_REG_STATUS_LO, init_status_lo);
+    if (has_status_hi) mmio_write32(&mmio, HPS_REG_STATUS_HI, init_status_hi);
+
     /* Optional boot.rom / boot0..3.rom auto-loader */
     int boot_roms_loaded = 0;
     if (autoload) {
@@ -1208,17 +1276,67 @@ int main(int argc, char **argv) {
         mmio_write32(&mmio, HPS_REG_STATUS_LO, st & ~1u); /* release reset */
     }
 
-    /* Optional direct --rom or --mra load */
-    if (mra_path) {
+    /* Optional TurboGrafx-CD / Turbo Duo subsystem (CUE/BIN or CHD + cd_bios.rom + EXT_BUS SCSI) */
+    pcecd_host_t pcecd;
+    pcecd_init(&pcecd, &host, verbose);
+    bool use_pcecd = is_tg16 && (cdrom_path != NULL || cd_enable);
+
+    if (use_pcecd) {
+        bool cd_sgx = false;
+        if (cdrom_path) {
+            if (pcecd_open_image(&pcecd, cdrom_path) != 0) {
+                fprintf(stderr, "kv260-hps-daemon: failed to open TG16 CD image: %s\n", cdrom_path);
+            } else if (verbose) {
+                printf("kv260-hps-daemon: opened TG16 CD %s (%u tracks, leadout=%u)\n",
+                       cdrom_path, pcecd_num_tracks(&pcecd), pcecd_leadout_lba(&pcecd));
+            }
+        }
+        /* Resolve CD BIOS path: --cd-bios > <cd_dir>/cd_bios.rom > <root>/games/TGFX16-CD/cd_bios.rom > --rom */
+        char bios_buf[512];
+        const char *eff_bios = cd_bios_path;
+        if (!eff_bios && cdrom_path) {
+            snprintf(bios_buf, sizeof(bios_buf), "%s", cdrom_path);
+            char *sl = strrchr(bios_buf, '/');
+            if (sl) {
+                snprintf(sl + 1, sizeof(bios_buf) - (size_t)(sl + 1 - bios_buf), "sgx");
+                if (access(bios_buf, R_OK) == 0) cd_sgx = true;
+                snprintf(sl + 1, sizeof(bios_buf) - (size_t)(sl + 1 - bios_buf), "cd_bios.rom");
+                if (access(bios_buf, R_OK) == 0) eff_bios = bios_buf;
+            }
+        }
+        if (!eff_bios) {
+            snprintf(bios_buf, sizeof(bios_buf), "%s/games/TGFX16-CD/cd_bios.rom", root_dir);
+            if (access(bios_buf, R_OK) == 0) eff_bios = bios_buf;
+        }
+        if (!eff_bios && rom_path) {
+            eff_bios = rom_path;
+        }
+
+        uint32_t st = mmio_read32(&mmio, HPS_REG_STATUS_LO);
+        mmio_write32(&mmio, HPS_REG_STATUS_LO, st | 1u);
+        if (eff_bios) {
+            int brc = pcecd_load_bios(&pcecd, eff_bios, cd_sgx);
+            if (brc != 0) {
+                fprintf(stderr, "kv260-hps-daemon: TG16 CD BIOS load failed (%d): %s\n", brc, eff_bios);
+            }
+        } else {
+            fprintf(stderr, "kv260-hps-daemon: warning: no TG16 cd_bios.rom found\n");
+            pcecd.enabled = true;
+        }
+        /* Pulse img_mounted AFTER cart_download ends so TurboGrafx16.sv latches cd_en=1 */
+        usleep(1000);
+        pcecd_notify_core_mount(&pcecd, true);
+        pcecd_sync_req(&pcecd);
+        usleep(5000);
+        mmio_write32(&mmio, HPS_REG_STATUS_LO, st & ~1u);
+    } else if (mra_path) {
         if (daemon_load_mra(&host, &mmio, mra_path, root_dir, ioctl_wide, rot_ovr, verbose) != 0) {
             fprintf(stderr, "kv260-hps-daemon: MRA load failed: %s\n", mra_path);
         }
     } else if (rom_path) {
         uint32_t st = mmio_read32(&mmio, HPS_REG_STATUS_LO);
         mmio_write32(&mmio, HPS_REG_STATUS_LO, st | 1u);
-        int rc = (strcasecmp(core_name, "snes") == 0 && is_snes_rom_ext(rom_path))
-                     ? daemon_stream_snes_rom(&host, rom_index, rom_path, verbose)
-                     : hps_io_ioctl_stream_file_ex(&host, rom_index, rom_path, ioctl_wide);
+        int rc = hps_io_ioctl_stream_file_ex(&host, rom_index, rom_path, ioctl_wide);
         usleep(5000);
         mmio_write32(&mmio, HPS_REG_STATUS_LO, st & ~1u);
         if (rc != 0) {
@@ -1241,10 +1359,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Open optional .cue/.bin CD-ROM/CDDA image */
+    /* Open optional non-TG16 .cue/.bin CD-ROM/CDDA image */
     cdrom_cue_t cd;
     bool cd_open = false;
-    if (cdrom_path) {
+    if (cdrom_path && !use_pcecd) {
         if (cdrom_cue_open(&cd, cdrom_path) == 0) {
             cd_open = true;
         } else {
@@ -1299,6 +1417,11 @@ int main(int argc, char **argv) {
         /* 120 Hz evdev input polling */
         daemon_inputs_poll(&inputs, &host, t_ms);
 
+        /* TurboGrafx-CD / Turbo Duo EXT_BUS SCSI & CDDA poll */
+        if (pcecd.enabled) {
+            pcecd_poll(&pcecd, t_ms);
+        }
+
         /* Virtual SD block R/W service */
         int sd_rc = hps_io_poll_sd(&host);
         if (sd_rc > 0) sd_ops_total += sd_rc;
@@ -1309,7 +1432,7 @@ int main(int argc, char **argv) {
         if (bk_rc > 0) bk_saves_total += bk_rc;
 
         if (once) break;
-        usleep(8333); /* ~120 Hz */
+        usleep(pcecd.enabled ? 1000u : 8333u); /* 1 kHz for CD SCSI, ~120 Hz otherwise */
     } while (!g_stop);
 
     /* Read final live status & print summary */
@@ -1324,15 +1447,18 @@ int main(int argc, char **argv) {
     uint32_t rtc_hi     = mmio_read32(&mmio, HPS_REG_RTC_HI);
     uint32_t ts_reg     = mmio_read32(&mmio, HPS_REG_TIMESTAMP);
 
+    uint32_t aud_peak   = mmio_read32(&mmio, KV260_REG_AUD_PEAK);
     if (once || dry_run || verbose) {
         printf("kv260-hps-daemon: mode=%s core=%s ini=%d inputs=%u slots=%u boot_roms=%d "
-               "cd_tracks=%u sd_ops=%d bk_saves=%d\n",
+               "cd_tracks=%u pcecd_cmds=%u pcecd_sectors=%u pcecd_cdda=%u sd_ops=%d bk_saves=%d\n",
                dry_run ? "dry-run" : "live", core_name, ini_loaded, inputs.count,
-               slots_mounted, boot_roms_loaded, cd_open ? cd.num_tracks : 0u,
+               slots_mounted, boot_roms_loaded,
+               pcecd.enabled ? pcecd_num_tracks(&pcecd) : (cd_open ? cd.num_tracks : 0u),
+               pcecd.cmd_count, pcecd.sectors_sent, pcecd.cdda_frames_sent,
                sd_ops_total, bk_saves_total);
-        printf("  GAMMA_STATUS=0x%08X ASCAL_MEAS=0x%08X (%ux%u) EMU_DIAG=0x%08X AXI_ERR=0x%08X\n",
+        printf("  GAMMA_STATUS=0x%08X ASCAL_MEAS=0x%08X (%ux%u) EMU_DIAG=0x%08X AXI_ERR=0x%08X AUD_PEAK=0x%08X\n",
                gamma_stat, ascal_meas, ascal_meas & 0xFFFu, (ascal_meas >> 12) & 0xFFFu,
-               emu_diag, axi_err);
+               emu_diag, axi_err, aud_peak);
         printf("  CORE_FTIME=%u CORE_FRAMES=%u CORE_FPS=%.2f Hz\n",
                core_ftime, core_frms, core_fps);
         printf("  RTC_LO=0x%08X RTC_HI=0x%08X TIMESTAMP=0x%08X\n",
@@ -1344,6 +1470,7 @@ int main(int argc, char **argv) {
         pthread_join(alsa.tid, NULL);
     }
     daemon_inputs_close(&inputs);
+    pcecd_close(&pcecd);
     if (cd_open) cdrom_cue_close(&cd);
     dp_restore_fb(&dp, keep_video);
     hps_io_host_close(&host);

@@ -86,7 +86,70 @@ int main(void) {
     printf("PASS 4: CDDA 2352B PCM & pregap readback exact\n");
 
     cdrom_cue_close(&cd);
+
+    /* 5. Multi-file ISO (MODE1/2048) + RIFF/WAVE CDDA + PREGAP (TurboGrafx-CD format) */
+    const char *wav_path  = "/tmp/test_cdrom_cue/trk01.wav";
+    const char *iso_path  = "/tmp/test_cdrom_cue/trk02.iso";
+    const char *wcue_path = "/tmp/test_cdrom_cue/pcecd.cue";
+    FILE *wf = fopen(wav_path, "wb");
+    assert(wf);
+    uint32_t wav_pcm_bytes = 3u * CDROM_RAW_SECTOR;
+    uint8_t whdr[44] = {
+        'R','I','F','F', 0,0,0,0, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0, 2,0, 0x44,0xAC,0,0, 0x10,0xB1,2,0, 4,0, 16,0,
+        'd','a','t','a', 0,0,0,0
+    };
+    uint32_t riff_sz = 36u + wav_pcm_bytes;
+    whdr[4]  = (uint8_t)(riff_sz & 0xFFu);        whdr[5]  = (uint8_t)((riff_sz >> 8) & 0xFFu);
+    whdr[6]  = (uint8_t)((riff_sz >> 16) & 0xFFu); whdr[7]  = (uint8_t)((riff_sz >> 24) & 0xFFu);
+    whdr[40] = (uint8_t)(wav_pcm_bytes & 0xFFu);        whdr[41] = (uint8_t)((wav_pcm_bytes >> 8) & 0xFFu);
+    whdr[42] = (uint8_t)((wav_pcm_bytes >> 16) & 0xFFu); whdr[43] = (uint8_t)((wav_pcm_bytes >> 24) & 0xFFu);
+    assert(fwrite(whdr, 1, sizeof(whdr), wf) == sizeof(whdr));
+    for (int s = 0; s < 3; s++) {
+        for (unsigned b = 0; b < CDROM_RAW_SECTOR; b++) sec[b] = (uint8_t)((0x55u + s * 7 + b) & 0xFFu);
+        assert(fwrite(sec, 1, sizeof(sec), wf) == sizeof(sec));
+    }
+    fclose(wf);
+
+    FILE *isf = fopen(iso_path, "wb");
+    assert(isf);
+    uint8_t isec[CDROM_COOKED_SECTOR];
+    for (int s = 0; s < 2; s++) {
+        for (unsigned b = 0; b < CDROM_COOKED_SECTOR; b++) isec[b] = (uint8_t)((0xA0u + s * 13 + b) & 0xFFu);
+        assert(fwrite(isec, 1, sizeof(isec), isf) == sizeof(isec));
+    }
+    fclose(isf);
+
+    FILE *wcf = fopen(wcue_path, "w");
+    assert(wcf);
+    fprintf(wcf,
+        "FILE \"trk01.wav\" WAVE\n"
+        "  TRACK 01 AUDIO\n"
+        "    INDEX 01 00:00:00\n"
+        "FILE \"trk02.iso\" BINARY\n"
+        "  TRACK 02 MODE1/2048\n"
+        "    PREGAP 00:03:00\n"
+        "    INDEX 01 00:00:00\n");
+    fclose(wcf);
+
+    cdrom_cue_t wcd;
+    assert(cdrom_cue_open(&wcd, wcue_path) == 0);
+    assert(wcd.num_tracks == 2);
+    assert(wcd.tracks[0].type == CD_TRACK_AUDIO && wcd.tracks[0].start_lba == 0 &&
+           wcd.tracks[0].length_lba == 3 && wcd.tracks[0].file_offset == 44);
+    assert(wcd.tracks[1].type == CD_TRACK_MODE1_2048 && wcd.tracks[1].pregap_lba == 3 &&
+           wcd.tracks[1].start_lba == 228 && wcd.tracks[1].length_lba == 2);
+    assert(wcd.leadout_lba == 230);
+    assert(cdrom_read_cdda_frame(&wcd, 0u, pcm) == 0);
+    assert(pcm[0] == 0x55u && pcm[1] == 0x56u); /* skipped 44-byte RIFF/WAVE header! */
+    assert(cdrom_read_data_sector(&wcd, 228u, cooked) == 0);
+    assert(cooked[0] == 0xA0u && cooked[1] == 0xA1u);
+    assert(cdrom_read_data_sector(&wcd, 229u, cooked) == 0);
+    assert(cooked[0] == 0xADu && cooked[1] == 0xAEu);
+    cdrom_cue_close(&wcd);
+    printf("PASS 5: RIFF/WAVE CDDA header skip + MODE1/2048 + PREGAP exact\n");
+
     assert(system("rm -rf /tmp/test_cdrom_cue") == 0);
-    printf("ALL 4/4 test_cdrom_cue TESTS PASSED!\n");
+    printf("ALL 5/5 test_cdrom_cue TESTS PASSED!\n");
     return 0;
 }

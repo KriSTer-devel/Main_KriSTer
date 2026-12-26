@@ -79,12 +79,21 @@ int hps_io_ioctl_stream_buf_ex(hps_io_host_t *h, uint8_t index, const uint8_t *d
 
     reg_wr(h, HPS_REG_IOCTL_ADDR, 0u);
     reg_wr(h, HPS_REG_IOCTL_CTRL, ctrl_dl);
+    /* Allow ioctl_download 2-FF CDC to settle in core clk_sys before first write */
+    (void)reg_rd(h, HPS_REG_IOCTL_CTRL);
+    (void)reg_rd(h, HPS_REG_IOCTL_CTRL);
 
     if (!wide) {
         for (size_t i = 0; i < len; i++) {
             int rc = ioctl_wait_ready(h, ctrl_idle);
             if (rc != 0) return rc;
             reg_wr(h, HPS_REG_IOCTL_DATA, (uint32_t)data[i]);
+            /* Settle reads so core ioctl_wait propagates back across 2-FF CDC */
+            (void)reg_rd(h, HPS_REG_IOCTL_WAIT);
+            (void)reg_rd(h, HPS_REG_IOCTL_WAIT);
+            (void)reg_rd(h, HPS_REG_IOCTL_WAIT);
+            rc = ioctl_wait_ready(h, ctrl_idle);
+            if (rc != 0) return rc;
         }
     } else {
         for (size_t i = 0; i < len; i += 2) {
@@ -93,6 +102,12 @@ int hps_io_ioctl_stream_buf_ex(hps_io_host_t *h, uint8_t index, const uint8_t *d
             uint16_t word = (uint16_t)data[i];
             if (i + 1 < len) word |= (uint16_t)((uint16_t)data[i + 1] << 8);
             reg_wr(h, HPS_REG_IOCTL_DATA, (uint32_t)word);
+            /* Settle reads so core ioctl_wait propagates back across 2-FF CDC */
+            (void)reg_rd(h, HPS_REG_IOCTL_WAIT);
+            (void)reg_rd(h, HPS_REG_IOCTL_WAIT);
+            (void)reg_rd(h, HPS_REG_IOCTL_WAIT);
+            rc = ioctl_wait_ready(h, ctrl_idle);
+            if (rc != 0) return rc;
         }
     }
 
@@ -232,6 +247,47 @@ int hps_io_unmount_slot(hps_io_host_t *h, unsigned slot) {
     return 0;
 }
 
+void hps_io_notify_mount(hps_io_host_t *h, unsigned slot, uint64_t size_bytes, bool readonly) {
+    if (!h || slot >= HPS_MAX_VD_SLOTS) return;
+    if (readonly) h->ro_mask |= (uint8_t)(1u << slot);
+    else          h->ro_mask &= (uint8_t)~(1u << slot);
+    reg_wr(h, HPS_REG_IMG_SIZE_LO, (uint32_t)(size_bytes & 0xFFFFFFFFULL));
+    reg_wr(h, HPS_REG_IMG_SIZE_HI, (uint32_t)(size_bytes >> 32));
+    reg_wr(h, HPS_REG_IMG_MOUNT, ((uint32_t)h->ro_mask << 4) | (1u << slot));
+}
+
+void hps_io_ext_begin(hps_io_host_t *h, bool fpga) {
+    if (!h) return;
+    uint32_t ctrl = 1u | (fpga ? 2u : 0u);
+    reg_wr(h, HPS_REG_EXT_CTRL, ctrl);
+    /* Dummy reads allow 2-FF CDC ext_enable to settle in core clk_sys before first strobe */
+    (void)reg_rd(h, HPS_REG_EXT_CTRL);
+    (void)reg_rd(h, HPS_REG_EXT_CTRL);
+}
+
+int hps_io_ext_xfer(hps_io_host_t *h, uint16_t din, uint16_t *dout) {
+    if (!h) return -EINVAL;
+    unsigned tries = 0;
+    while ((reg_rd(h, HPS_REG_EXT_CTRL) & 4u) != 0u) {
+        if (++tries > 200000u) return -ETIMEDOUT;
+    }
+    reg_wr(h, HPS_REG_EXT_DATA, (uint32_t)din);
+    tries = 0;
+    while ((reg_rd(h, HPS_REG_EXT_CTRL) & 4u) != 0u) {
+        if (++tries > 200000u) return -ETIMEDOUT;
+    }
+    uint32_t v = reg_rd(h, HPS_REG_EXT_DATA);
+    if (dout) *dout = (uint16_t)(v & 0xFFFFu);
+    return 0;
+}
+
+void hps_io_ext_end(hps_io_host_t *h) {
+    if (!h) return;
+    reg_wr(h, HPS_REG_EXT_CTRL, 0u);
+    (void)reg_rd(h, HPS_REG_EXT_CTRL);
+    (void)reg_rd(h, HPS_REG_EXT_CTRL);
+}
+
 int hps_io_poll_sd(hps_io_host_t *h) {
     if (!h) return -EINVAL;
     uint32_t st = reg_rd(h, HPS_REG_SD_STATUS);
@@ -266,7 +322,9 @@ int hps_io_poll_sd(hps_io_host_t *h) {
                               (uint32_t)sector[w * 4u + 0u];
                 reg_wr(h, HPS_REG_SD_BUFF_BASE + w * 4u, v);
             }
-            reg_wr(h, HPS_REG_SD_ACK, 1u << slot);
+            /* Bit 4 (0x10) triggers kv260_hps_io 512-byte canonical MiSTer stream (~10.5us @ 50MHz) */
+            reg_wr(h, HPS_REG_SD_ACK, 0x10u | (1u << slot));
+            usleep(200);
             reg_wr(h, HPS_REG_SD_ACK, 0u);
             serviced++;
         } else if (do_wr) {
