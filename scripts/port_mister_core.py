@@ -130,12 +130,13 @@ def extract_pll_freqs(repo_dir):
         os.path.join(repo_dir, "sys", "pll_0002.v"),
         os.path.join(repo_dir, "pll_0002.v"),
         os.path.join(repo_dir, "rtl", "pll_0002.v"),
-    ] + glob.glob(os.path.join(repo_dir, "**", "pll*0002.v"), recursive=True)
+        os.path.join(repo_dir, "rtl", "pll", "pll_0002.v"),
+    ] + sorted(glob.glob(os.path.join(repo_dir, "**", "pll*0002.v"), recursive=True))
     freq_re = re.compile(r'output_clock_frequency(\d+)\s*\("([0-9.]+)\s*MHz"\)')
     freqs = {}
     for c in candidates:
         bn = os.path.basename(c).lower()
-        if "hdmi" in bn or "audio" in bn:
+        if "hdmi" in bn or "audio" in bn or bn.startswith("pll2"):
             continue
         if os.path.exists(c):
             txt = open(c, "r", errors="ignore").read()
@@ -356,6 +357,7 @@ def patch_emu_and_build_adapter(emu_path, repo_dir, core_id, out_dir, sdram_row_
     wire_init_re = re.compile(r"^(\s*)wire(\s+(?:signed\s+)?(?:\[[^\]]+\]\s*)*)([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);(\s*(?://.*)?)$")
     wire_ml_init_re = re.compile(r"^(\s*)wire(\s+(?:signed\s+)?(?:\[[^\]]+\]\s*)*)([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
     blk_depth = 0
+    struct_depth = 0
     ifdef_depth = 0
     wire_promoted = False
     for ln in body.splitlines():
@@ -365,6 +367,8 @@ def patch_emu_and_build_adapter(emu_path, repo_dir, core_id, out_dir, sdram_row_
             ifdef_depth += 1
         elif re.match(r"^`endif\b", s_nc):
             ifdef_depth = max(0, ifdef_depth - 1)
+        if re.search(r"\b(?:struct|union|enum)\b.*\{", nc):
+            struct_depth += 1
         n_beg = len(re.findall(r"\bbegin\b", nc))
         n_end = len(re.findall(r"\bend\b", nc))
         wm = wire_decl_re.match(ln)
@@ -377,7 +381,7 @@ def patch_emu_and_build_adapter(emu_path, repo_dir, core_id, out_dir, sdram_row_
         if lp_re.match(ln) and ifdef_depth == 0:
             hoisted_lp.append(ln.strip())
             continue
-        if blk_depth == 0 and ifdef_depth == 0:
+        if blk_depth == 0 and struct_depth == 0 and ifdef_depth == 0:
             # Hoist forward-referenced wire decls (prevents Vivado Synth 8-8895 1-bit implicit wire truncation!)
             if wm:
                 wnames = [re.match(r"([A-Za-z_][A-Za-z0-9_]*)", w.strip()).group(1) for w in wm.group(3).split(",")]
@@ -413,6 +417,8 @@ def patch_emu_and_build_adapter(emu_path, repo_dir, core_id, out_dir, sdram_row_
         new_lines.append(ln)
         seen_text += "\n" + nc
         blk_depth = max(0, blk_depth + n_beg - n_end)
+        if struct_depth > 0 and "}" in nc:
+            struct_depth = max(0, struct_depth - nc.count("}"))
     hoisted = hoisted_lp + hoisted_reg
     if hoisted or wire_promoted:
         hdr = ("\n// Auto-hoisted late localparam/reg decls for Vivado SV\n" + "\n".join(hoisted) + "\n") if hoisted else "\n"
@@ -647,7 +653,7 @@ foreach f [get_files -filter {{FILE_TYPE == Verilog && NAME !~ *bd_wrapper.v}}] 
   }}
 }}
 catch {{ set_property library altera_mf [get_files *altera_mf_components.vhd] }}
-catch {{ set_property is_global_include true [get_files *unit_typedefs.svh] }}
+catch {{ set_property is_global_include false [get_files *unit_typedefs.svh] }}
 set_property include_dirs [list {inc_tcl}] [current_fileset]
 {macro_tcl}
 add_files -fileset constrs_1 -norecurse "{dirtfox_dir}/vivado/kv260_template.xdc"
@@ -1080,10 +1086,9 @@ end"""
         if _opl_old in vnew:
             vnew = vnew.replace(_opl_old, _opl_new)
             changed = True
-    # atari7800 rtl/cache_ram.v: byte-enabled TDP BRAM read-first (Vivado rejects whole-word write-first mux with byteena)
-    if "q_a_out <= wren_a_i ? wdata_a_i : mem_q[addr_a_i];" in vnew and "q_b_out <= wren_b_i ? wdata_b_i : mem_q[addr_b_i];" in vnew:
-        vnew = vnew.replace("q_a_out <= wren_a_i ? wdata_a_i : mem_q[addr_a_i];", "q_a_out <= mem_q[addr_a_i];")
-        vnew = vnew.replace("q_b_out <= wren_b_i ? wdata_b_i : mem_q[addr_b_i];", "q_b_out <= mem_q[addr_b_i];")
+    # atari7800 rtl/cache_ram.v: route cache_ram_tdp_dc_be to altsyncram shim (native per-byte Xilinx BRAM36E2 inference)
+    if "module cache_ram_tdp_dc_be" in vnew and "`ifdef ALTERA_RESERVED_QIS" in vnew:
+        vnew = vnew.replace("`ifdef ALTERA_RESERVED_QIS", "`ifndef KV260_FORCE_ALTSYNCRAM_OFF")
         changed = True
     # amstrad rtl/Amstrad_motherboard.v: hoist crtc_dout/ppi_dout/kbd_out 8-bit wire decls before T80pa .di() (Vivado implicit 1-bit wire bug!)
     if ".di(crtc_dout & ppi_dout & cpu_din)," in vnew and "wire  [7:0] crtc_dout;" in vnew:
@@ -1344,6 +1349,13 @@ begin
         if vnew2 != vnew:
             vnew = vnew2
             changed = True
+    # coco3 OVO.vhd: replace non-constant dynamic slice vin_v((hcpt/8)*5 TO (hcpt/8)*5+4) with 5-bit loop
+    if "char_v:=vin_v((hcpt/8)*5 TO (hcpt/8)*5+4);" in vnew:
+        vnew = vnew.replace(
+            "char_v:=vin_v((hcpt/8)*5 TO (hcpt/8)*5+4);",
+            "for ci in 0 to 4 loop char_v(4 - ci) := vin_v((hcpt/8)*5 + ci); end loop;"
+        )
+        changed = True
     return vnew, changed
 
 
