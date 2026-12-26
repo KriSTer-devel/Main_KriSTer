@@ -1,0 +1,32 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          krister-xmpu
+# Required-Start:    $local_fs
+# Default-Start:     2 3 4 5
+# Short-Description: KriSTer /proc/iomem carveout check and ZynqMP XMPU PL isolation lock
+### END INIT INFO
+
+LOGFILE=/var/log/krister-isolation.log
+
+case "$1" in
+    start)
+        if [ -x /usr/bin/krister-xmpu-lock ]; then
+            echo "$(date): verifying /proc/iomem PL carveout..." >> "$LOGFILE"
+            /usr/bin/krister-xmpu-lock --check-iomem >> "$LOGFILE" 2>&1 || true
+            /usr/bin/krister-xmpu-lock --lock >> "$LOGFILE" 2>&1 || true
+        fi
+        ;;
+    status)
+        if [ -x /usr/bin/krister-xmpu-lock ]; then
+            /usr/bin/krister-xmpu-lock --check-iomem
+            /usr/bin/krister-xmpu-lock --inspect || true
+        fi
+        ;;
+    stop)
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|status}"
+        exit 1
+        ;;
+esac
+exit 0

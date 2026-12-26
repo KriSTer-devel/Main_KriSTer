@@ -6,7 +6,7 @@
 # Short-Description: KV260 hardware watchdog and panic-reboot guard
 ### END INIT INFO
 
-PIDFILE=/var/run/kv260-watchdog.pid
+PIDFILE=/run/kv260-watchdog.pid
 LOGFILE=/var/log/kv260-watchdog.log
 
 apply_sysctls() {
@@ -20,9 +20,6 @@ apply_sysctls() {
 
 start() {
     apply_sysctls
-    if [ ! -e /dev/watchdog ] && [ ! -e /dev/watchdog0 ]; then
-        modprobe cdns_wdt 2>/dev/null || modprobe xilinx_wdt 2>/dev/null || true
-    fi
     WDEV=""
     [ -c /dev/watchdog ] && WDEV=/dev/watchdog
     [ -z "$WDEV" ] && [ -c /dev/watchdog0 ] && WDEV=/dev/watchdog0
@@ -34,8 +31,8 @@ start() {
         echo "kv260-watchdog already running (pid $(cat "$PIDFILE"))"
         return 0
     fi
-    if command -v watchdog >/dev/null 2>&1; then
-        watchdog -t 5 -T 30 "$WDEV"
+    if [ -x /sbin/watchdog ] || command -v watchdog >/dev/null 2>&1; then
+        /sbin/watchdog -t 5 -T 30 "$WDEV"
         pidof watchdog | awk '{print $1}' > "$PIDFILE" 2>/dev/null || true
         echo "$(date): started BusyBox watchdog -t 5 -T 30 on $WDEV" >> "$LOGFILE"
     else

@@ -17,7 +17,7 @@ all: host aarch64
 $(BUILD_DIR) $(AARCH_DIR):
 	mkdir -p $@
 
-host: $(BUILD_DIR) $(BUILD_DIR)/kv260-menu $(BUILD_DIR)/kv260-tone $(BUILD_DIR)/kv260-webui $(BUILD_DIR)/kv260-lanlink $(BUILD_DIR)/kv260-hps-daemon
+host: $(BUILD_DIR) $(BUILD_DIR)/kv260-menu $(BUILD_DIR)/kv260-tone $(BUILD_DIR)/kv260-webui $(BUILD_DIR)/kv260-lanlink $(BUILD_DIR)/kv260-hps-daemon $(BUILD_DIR)/krister-xmpu-lock $(BUILD_DIR)/krister-hotkeyd
 
 $(BUILD_DIR)/kv260-menu: src/kv260_menu.c $(MENU_SRCS) | $(BUILD_DIR)
 	$(CC_HOST) $(CFLAGS) -o $@ src/kv260_menu.c $(MENU_SRCS)
@@ -34,7 +34,13 @@ $(BUILD_DIR)/kv260-lanlink: src/kv260_lanlink.c src/lanlink.c | $(BUILD_DIR)
 $(BUILD_DIR)/kv260-hps-daemon: src/kv260_hps_daemon.c $(DAEMON_SRCS) | $(BUILD_DIR)
 	$(CC_HOST) $(CFLAGS) -o $@ src/kv260_hps_daemon.c $(DAEMON_SRCS) -lpthread
 
-aarch64: $(AARCH_DIR) $(AARCH_DIR)/kv260-menu $(AARCH_DIR)/kv260-tone $(AARCH_DIR)/kv260-webui $(AARCH_DIR)/kv260-lanlink $(AARCH_DIR)/kv260-hps-daemon
+$(BUILD_DIR)/krister-xmpu-lock: src/krister-xmpu-lock.c | $(BUILD_DIR)
+	$(CC_HOST) $(CFLAGS) -o $@ src/krister-xmpu-lock.c
+
+$(BUILD_DIR)/krister-hotkeyd: src/krister-hotkeyd.c | $(BUILD_DIR)
+	$(CC_HOST) $(CFLAGS) -o $@ src/krister-hotkeyd.c
+
+aarch64: $(AARCH_DIR) $(AARCH_DIR)/kv260-menu $(AARCH_DIR)/kv260-tone $(AARCH_DIR)/kv260-webui $(AARCH_DIR)/kv260-lanlink $(AARCH_DIR)/kv260-hps-daemon $(AARCH_DIR)/krister-xmpu-lock $(AARCH_DIR)/krister-hotkeyd
 
 $(AARCH_DIR)/kv260-menu: src/kv260_menu.c $(MENU_SRCS) | $(AARCH_DIR)
 	$(CC_AARCH64) $(CFLAGS) -static -o $@ src/kv260_menu.c $(MENU_SRCS)
@@ -50,6 +56,12 @@ $(AARCH_DIR)/kv260-lanlink: src/kv260_lanlink.c src/lanlink.c | $(AARCH_DIR)
 
 $(AARCH_DIR)/kv260-hps-daemon: src/kv260_hps_daemon.c $(DAEMON_SRCS) | $(AARCH_DIR)
 	$(CC_AARCH64) $(CFLAGS) -static -o $@ src/kv260_hps_daemon.c $(DAEMON_SRCS) -lpthread
+
+$(AARCH_DIR)/krister-xmpu-lock: src/krister-xmpu-lock.c | $(AARCH_DIR)
+	$(CC_AARCH64) $(CFLAGS) -static -o $@ src/krister-xmpu-lock.c
+
+$(AARCH_DIR)/krister-hotkeyd: src/krister-hotkeyd.c | $(AARCH_DIR)
+	$(CC_AARCH64) $(CFLAGS) -static -o $@ src/krister-hotkeyd.c
 
 $(BUILD_DIR)/test_mister_ini: tests/test_mister_ini.c src/mister_ini.c | $(BUILD_DIR)
 	$(CC_HOST) $(CFLAGS) -o $@ tests/test_mister_ini.c src/mister_ini.c

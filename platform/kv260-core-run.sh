@@ -185,7 +185,20 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+verify_pl_isolation() {
+    [ "$DRYRUN" = "1" ] && return 0
+    sync
+    if [ -x /usr/bin/krister-xmpu-lock ]; then
+        if ! /usr/bin/krister-xmpu-lock --check-iomem >/dev/null 2>&1; then
+            echo "kv260-core-run: REFUSING to load bitstream: /proc/iomem PL carveout 0x40000000-0x5FFFFFFF missing!" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
 apply_overlay() {
+    verify_pl_isolation || return 1
     local ov="$1" dtbo="$2"
     [ -n "$ov" ] && [ -n "$dtbo" ] || return 0
     if [ "$DRYRUN" = "1" ]; then

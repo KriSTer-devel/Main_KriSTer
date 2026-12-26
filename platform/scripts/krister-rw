@@ -1,0 +1,7 @@
+#!/bin/sh
+# Temporarily remount KV260 rootfs read-write for intentional OS maintenance.
+# Run krister-ro when finished!
+set -e
+touch /run/krister-rw-mode 2>/dev/null || true
+mount -o remount,rw /
+echo "KriSTer rootfs is now READ-WRITE. Run 'krister-ro' when done."

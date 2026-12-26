@@ -1,0 +1,65 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          krister-ro-overlay
+# Required-Start:
+# Default-Start:     S
+# Short-Description: KriSTer read-only OS rootfs protection with tmpfs overlay on /etc and /var
+### END INIT INFO
+
+# Ensures the OS rootfs stays mounted READ-ONLY so no PL core crash or hard
+# power-pull can corrupt ext4 OS metadata, while keeping /etc and /var writable
+# in RAM via Linux overlayfs (CONFIG_OVERLAY_FS=y).
+
+case "$1" in
+    start)
+        # Ensure /tmp and /run are tmpfs
+        mountpoint -q /run || mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null || true
+        mountpoint -q /tmp || mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
+
+        OVL_BASE=/run/krister-ovl
+        mkdir -p "$OVL_BASE"
+
+        # Mount overlayfs on /etc and /var so dropbear, udhcpc, syslogd, crond work seamlessly on RO root
+        if grep -qw overlay /proc/filesystems 2>/dev/null; then
+            for dir in etc var; do
+                if ! awk -v mp="/$dir" '$2 == mp && $3 == "overlay" { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+                    mkdir -p "$OVL_BASE/$dir/up" "$OVL_BASE/$dir/work"
+                    mount -t overlay overlay                         -o "lowerdir=/$dir,upperdir=$OVL_BASE/$dir/up,workdir=$OVL_BASE/$dir/work"                         "/$dir" 2>/dev/null || true
+                fi
+            done
+        else
+            # Fallback if overlayfs ever unavailable: tmpfs on /var/log, /var/run, /var/tmp
+            mkdir -p /var/log /var/run /var/tmp 2>/dev/null || true
+            mountpoint -q /var/log || mount -t tmpfs -o mode=0755 tmpfs /var/log 2>/dev/null || true
+            mountpoint -q /var/tmp || mount -t tmpfs -o mode=1777 tmpfs /var/tmp 2>/dev/null || true
+        fi
+
+        # Auto-mount dedicated writable data partition (/media/fat) if present (3-partition release layout)
+        if ! mountpoint -q /media/fat 2>/dev/null; then
+            for dev in /dev/mmcblk1p3 /dev/mmcblk0p3; do
+                if [ -b "$dev" ]; then
+                    mkdir -p /media/fat 2>/dev/null || true
+                    mount -o rw,noatime,sync "$dev" /media/fat 2>/dev/null ||                         mount -o rw,noatime "$dev" /media/fat 2>/dev/null || true
+                    break
+                fi
+            done
+        fi
+
+        # Re-enforce RO on / unless explicitly overridden by /boot/krister-rw-override
+        if [ ! -e /run/krister-rw-mode ]; then
+            mount -o remount,ro / 2>/dev/null || true
+        fi
+        ;;
+    stop)
+        sync
+        ;;
+    status)
+        awk '$2 == "/" { print "rootfs:", $4 }' /proc/mounts
+        awk '$3 == "overlay" { print "overlay:", $2 }' /proc/mounts
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|status}"
+        exit 1
+        ;;
+esac
+exit 0

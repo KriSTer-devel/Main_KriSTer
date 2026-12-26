@@ -6,9 +6,8 @@
 # Short-Description: KV260 network/SSH self-heal and soft-reboot guard
 ### END INIT INFO
 
-PIDFILE=/var/run/kv260-netguard.pid
+PIDFILE=/run/kv260-netguard.pid
 LOGFILE=/var/log/kv260-netguard.log
-# Optional override via /etc/default/kv260-netguard (NETGUARD_TARGETS="gw1 gw2")
 [ -f /etc/default/kv260-netguard ] && . /etc/default/kv260-netguard
 
 get_targets() {
@@ -27,10 +26,10 @@ run_daemon() {
     while true; do
         sleep 15
 
-        # 1. Ensure SSH daemon (dropbear or sshd) is alive
+        # 1. Ensure SSH daemon (dropbear) is alive (Buildroot init script is S50dropbear)
         if ! pidof dropbear >/dev/null 2>&1 && ! pidof sshd >/dev/null 2>&1; then
-            echo "$(date): SSH daemon down, restarting dropbear" >> "$LOGFILE"
-            /etc/init.d/dropbear start >/dev/null 2>&1 || /usr/sbin/dropbear -B >/dev/null 2>&1 || true
+            echo "$(date): SSH daemon down, restarting S50dropbear" >> "$LOGFILE"
+            /etc/init.d/S50dropbear start >/dev/null 2>&1 || /usr/sbin/dropbear -R >/dev/null 2>&1 || true
         fi
 
         # 2. Check network reachability against default gateway / configured targets
@@ -57,11 +56,12 @@ run_daemon() {
         fail_cnt=$((fail_cnt + 1))
         echo "$(date): network check failed ($fail_cnt)" >> "$LOGFILE"
 
-        # 3. After 3 failures (~45s): unload PL bitstream & bounce eth0
+        # 3. After 3 failures (~45s): unload PL bitstream, restore PS HDMI, bounce eth0
         if [ "$fail_cnt" -eq 3 ] && [ "$unloaded" -eq 0 ]; then
             unloaded=1
-            echo "$(date): attempting recovery: fpgautil -R + bounce eth0" >> "$LOGFILE"
+            echo "$(date): attempting recovery: fpgautil -R + restore HDMI + bounce eth0" >> "$LOGFILE"
             fpgautil -R >/dev/null 2>&1 || true
+            [ -x /usr/bin/krister-hotkeyd ] && /usr/bin/krister-hotkeyd --restore-hdmi >/dev/null 2>&1 || true
             ip link set eth0 down 2>/dev/null || ifconfig eth0 down 2>/dev/null || true
             sleep 1
             ip link set eth0 up 2>/dev/null || ifconfig eth0 up 2>/dev/null || true

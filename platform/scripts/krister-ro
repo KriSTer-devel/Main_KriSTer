@@ -1,0 +1,7 @@
+#!/bin/sh
+# Sync all pending writes and return KV260 rootfs to protected READ-ONLY mode.
+set -e
+sync
+rm -f /run/krister-rw-mode 2>/dev/null || true
+mount -o remount,ro /
+echo "KriSTer rootfs is now READ-ONLY (protected)."
