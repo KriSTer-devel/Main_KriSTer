@@ -30,6 +30,7 @@ ARM/Linux platform software, core launcher, HPS I/O daemon, WebUI, SD image buil
 | Super Nintendo Entertainment System (SNES) | Console | [SNES_KriSTer](https://github.com/KriSTer-devel/SNES_KriSTer) | VERIFIED LIVE HDMI PASS (512x224 @ 60.10 Hz, AXI_ERR=0) |
 | Sega Genesis / Mega Drive | Console | [Genesis_KriSTer](https://github.com/KriSTer-devel/Genesis_KriSTer) | VERIFIED LIVE HDMI PASS (320x225 @ 59.92 Hz, AXI_ERR=0) |
 | SNK Neo Geo AES/MVS | Console | [NeoGeo_KriSTer](https://github.com/KriSTer-devel/NeoGeo_KriSTer) | BUILT — VIDEO TIMING LOCKED (AWAITING .neo CART TEST) (320x224 @ 59.60 Hz, AXI_ERR=0 (BIOS loaded, awaiting .neo cart ROM)) |
+| Pentium-PC (Pentium MMX + 3dfx Voodoo1) | Computer | [Pentium-PC_KriSTer](https://github.com/KriSTer-devel/Pentium-PC_KriSTer) | VERIFIED LIVE DP/HDMI + AUDIO PASS (187.512 MHz, WNS=+0.020 ns, 7/7 3dfx games, Quake demo1 18.5 FPS) |
 | Apple II+ | Computer | [Apple-II_KriSTer](https://github.com/KriSTer-devel/Apple-II_KriSTer) | VERIFIED LIVE HDMI PASS (560x192 @ 59.94 Hz, AXI_ERR=0) |
 | Amstrad CPC | Computer | [Amstrad_KriSTer](https://github.com/KriSTer-devel/Amstrad_KriSTer) | WIP — BITSTREAM BUILT & DEPLOYED (SDRAM BANK/CAS BRINGUP) (WIP — forward-declaration wire-hoister fix applied; boot.rom streams cleanly) |
 | Sinclair ZX Spectrum | Computer | [ZX-Spectrum_KriSTer](https://github.com/KriSTer-devel/ZX-Spectrum_KriSTer) | WIP — REBUILDING WITH WIRE-HOISTER FIX (WIP — Vivado implicit-wire truncation fix applied) |
